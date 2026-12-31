@@ -104,6 +104,7 @@ try:
         MKKV_V2_LAYER_DESC_FMT,
         _expected_mkkv_layer_lengths,
     )
+    MKKV_MAX_GENERIC_LAYERS = int(getattr(_mk, "MKKV_MAX_GENERIC_LAYERS", 64))
     from mongrelkv.security import (  # type: ignore[import-not-found]
         HYBRID_ENVELOPE_BYTES,
         MAX_DECODED_BYTES,
@@ -129,6 +130,7 @@ except ImportError as _exc:  # pragma: no cover - surfaced cleanly if SDK unavai
     compute_crc32 = None
     compute_sha256_hex = None
     MONGRELKV_SDK_AVAILABLE = False
+    MKKV_MAX_GENERIC_LAYERS = 64
     _SDK_IMPORT_ERROR = str(_exc)
 
 
@@ -1140,12 +1142,26 @@ def validate_mkkv_headers(
     if scope_id not in WIRE_ID_TO_SCOPE:
         raise MongrelKVRequestError("invalid_request", f"Unknown MKKV scope_id {scope_id}")
     scope = WIRE_ID_TO_SCOPE[scope_id]
-    exp_layers = SCOPE_LAYERS[scope]
-    if n_layers != len(exp_layers):
-        raise MongrelKVRequestError(
-            "invalid_request",
-            f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}",
-        )
+    is_generic_global = scope == "generic_global"
+    if is_generic_global:
+        if strict_bolt_geometry:
+            raise MongrelKVRequestError(
+                "invalid_request",
+                "MKKV scope 'generic_global' (scope_id=8) is rejected under strict_bolt_geometry=True",
+            )
+        if not (1 <= n_layers <= MKKV_MAX_GENERIC_LAYERS):
+            raise MongrelKVRequestError(
+                "invalid_request",
+                f"MKKV generic_global n_layers ({n_layers}) must be in 1..={MKKV_MAX_GENERIC_LAYERS}",
+            )
+        exp_layers: tuple[int, ...] | None = None
+    else:
+        exp_layers = SCOPE_LAYERS[scope]
+        if n_layers != len(exp_layers):
+            raise MongrelKVRequestError(
+                "invalid_request",
+                f"MKKV n_layers ({n_layers}) != expected {len(exp_layers)} for scope {scope!r}",
+            )
     if n_tokens == 0 or n_kv_heads == 0:
         raise MongrelKVRequestError(
             "invalid_request", f"MKKV invalid geometry n_tokens={n_tokens} n_kv_heads={n_kv_heads}"
@@ -1186,7 +1202,8 @@ def validate_mkkv_headers(
         pos = MKKV_HEADER_BYTES
         layers_meta: list[MkkvLayerHeader] = []
         total_decoded_bytes = 0
-        for idx, exp_lid in enumerate(exp_layers):
+        prev_lid: int | None = None
+        for idx in range(n_layers):
             if pos + desc_size > total_len:
                 raise MongrelKVRequestError(
                     "invalid_request", f"MKKV truncated layer descriptor at index {idx}"
@@ -1201,17 +1218,12 @@ def validate_mkkv_headers(
                     raise MongrelKVRequestError(
                         "invalid_request", f"MKKV v1 layer {lid} non-zero reserved byte 0x{res:02x}"
                     )
-                exp_glob = is_global_layer(exp_lid)
-                if (is_glob_b == 1) != exp_glob:
-                    raise MongrelKVRequestError(
-                        "invalid_request",
-                        f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}",
-                    )
                 lq = page_quant
             else:
                 lid, hd, lq_byte, lgs, res0, res1, k_len, v_len, ks_len, vs_len = struct.unpack_from(
                     MKKV_V2_LAYER_DESC_FMT, mv, pos
                 )
+                is_glob_b = 1
                 lq = KvQuantKind.from_v2_u8(lq_byte)
                 if lgs != lq.group_size:
                     raise MongrelKVRequestError(
@@ -1223,13 +1235,29 @@ def validate_mkkv_headers(
                         "invalid_request",
                         f"MKKV v2 layer {lid} non-zero reserved bytes ({res0}, {res1})",
                     )
-                exp_glob = is_global_layer(exp_lid)
             pos += desc_size
 
-            if lid != exp_lid:
+            if is_generic_global:
+                if prev_lid is not None and lid <= prev_lid:
+                    raise MongrelKVRequestError(
+                        "invalid_request",
+                        f"MKKV generic_global layer[{idx}] id ({lid}) must be strictly greater than previous ({prev_lid})",
+                    )
+                prev_lid = lid
+                exp_glob = True
+            else:
+                assert exp_layers is not None
+                exp_lid = exp_layers[idx]
+                if lid != exp_lid:
+                    raise MongrelKVRequestError(
+                        "invalid_request",
+                        f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}",
+                    )
+                exp_glob = is_global_layer(exp_lid)
+            if not is_mixed_v2 and (is_glob_b == 1) != exp_glob:
                 raise MongrelKVRequestError(
                     "invalid_request",
-                    f"MKKV layer[{idx}] id ({lid}) != expected {exp_lid} for scope {scope!r}",
+                    f"MKKV v1 layer {lid} is_global={is_glob_b == 1} != expected {exp_glob}",
                 )
             if strict_bolt_geometry:
                 exp_hd = BOLT_GLOBAL_HEAD_DIM if exp_glob else BOLT_LOCAL_HEAD_DIM
@@ -1802,11 +1830,43 @@ def validate_and_prepare_request(
                 "invalid_request",
                 "Glimmer MKKV requires mongrel_kv_pos_offset == 0 (global attention begins at position 0)",
             )
-        if not is_mock and arch_norm not in ("glimmer", "muse-glimmer", "gemma4"):
+        _GEMMA4_VARIANT_GLOBALS: dict[str, tuple[frozenset[int], int, int]] = {
+            "gemma-4-e2b": (frozenset({4, 9, 14}), 1, 512),
+            "gemma4-e2b": (frozenset({4, 9, 14}), 1, 512),
+            "gemma-4-e4b": (frozenset({5, 11, 17, 23}), 2, 512),
+            "gemma4-e4b": (frozenset({5, 11, 17, 23}), 2, 512),
+            "gemma-4-26b-a4b": (frozenset({5, 11, 17, 23, 29}), 2, 512),
+            "gemma4-30l": (frozenset({5, 11, 17, 23, 29}), 2, 512),
+            "gemma-4-31b": (frozenset({5, 11, 17, 23, 29, 35, 41, 47, 53, 59}), 4, 512),
+            "gemma4-60l": (frozenset({5, 11, 17, 23, 29, 35, 41, 47, 53, 59}), 4, 512),
+        }
+        if not is_mock and arch_norm not in ("glimmer", "muse-glimmer", "gemma4") and arch_norm not in _GEMMA4_VARIANT_GLOBALS:
             raise MongrelKVRequestError(
                 "unsupported_architecture",
                 f"UnsupportedArchitecture: MKKV sparse KV is unsupported on Tintero '{arch_norm}' (use tintero-glimmer for MKKV or MHSP for Qwen4)",
             )
+        if not is_mock and arch_norm in _GEMMA4_VARIANT_GLOBALS:
+            exp_globals, exp_kv_heads, exp_hd = _GEMMA4_VARIANT_GLOBALS[arch_norm]
+            if mp_kv.n_kv_heads != exp_kv_heads:
+                raise MongrelKVRequestError(
+                    "unsupported_architecture",
+                    f"UnsupportedArchitecture: {arch_norm} global layers require n_kv_heads == {exp_kv_heads} (got {mp_kv.n_kv_heads})",
+                )
+            covered_globals: set[int] = set()
+            for layer in mp_kv.layers:
+                lid = int(layer.layer_id)
+                if layer.is_global:
+                    if lid not in exp_globals or int(layer.head_dim) != exp_hd:
+                        raise MongrelKVRequestError(
+                            "unsupported_architecture",
+                            f"UnsupportedArchitecture: MKKV global layer {lid} does not match {arch_norm} geometry",
+                        )
+                    covered_globals.add(lid)
+            if covered_globals != exp_globals:
+                raise MongrelKVRequestError(
+                    "unsupported_architecture",
+                    f"UnsupportedArchitecture: MKKV page must cover all {len(exp_globals)} {arch_norm} global layers (got {sorted(covered_globals)})",
+                )
         if not is_mock and arch_norm in ("glimmer", "muse-glimmer"):
             if mp_kv.n_kv_heads != 2:
                 raise MongrelKVRequestError(
